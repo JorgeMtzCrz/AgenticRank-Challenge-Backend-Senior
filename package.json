@@ -1,0 +1,25 @@
+{
+  "name": "quickbite-api",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "migrate": "knex migrate:latest",
+    "seed": "knex seed:run",
+    "setup": "knex migrate:latest && knex seed:run",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^17.2.4",
+    "express": "^5.2.1",
+    "knex": "^3.1.0",
+    "morgan": "^1.10.1",
+    "pg": "^8.18.0"
+  }
+}
