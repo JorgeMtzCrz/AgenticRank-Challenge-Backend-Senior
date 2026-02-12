@@ -3,7 +3,6 @@ const router = express.Router();
 const db = require('../models/db');
 
 // GET /orders - List orders with restaurant and rider info
-// BUG: N+1 query - fetches restaurant and rider separately for EACH order
 router.get('/', async (req, res) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
@@ -17,8 +16,6 @@ router.get('/', async (req, res) => {
 
     const orders = await query;
 
-    // Fetch restaurant and rider details for each order individually
-    // This is the N+1 problem - for 20 orders, this makes 40 extra queries
     const enrichedOrders = [];
     for (const order of orders) {
       const restaurant = await db('restaurants').where('id', order.restaurant_id).first();
