@@ -49,7 +49,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// GET /orders/:id - Get single order
+
 router.get('/:id', async (req, res) => {
   try {
     const order = await db('orders').where('id', req.params.id).first();
@@ -58,7 +58,6 @@ router.get('/:id', async (req, res) => {
       return res.status(404).json({ error: 'Order not found' });
     }
 
-    // Same N+1 pattern here but for single order it's less of an issue
     const restaurant = await db('restaurants').where('id', order.restaurant_id).first();
     const rider = order.rider_id ? await db('riders').where('id', order.rider_id).first() : null;
     const customer = await db('customers').where('id', order.customer_id).first();
@@ -76,8 +75,7 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// POST /orders - Create a new order
-// BUG: No idempotency key - if client retries (network timeout, etc.), order gets duplicated
+
 router.post('/', async (req, res) => {
   try {
     const { restaurant_id, customer_id, items, special_instructions } = req.body;
@@ -108,7 +106,6 @@ router.post('/', async (req, res) => {
     const delivery_fee = 2.99;
     const total = subtotal + delivery_fee;
 
-    // No idempotency check — duplicate POST = duplicate order
     const [newOrder] = await db('orders').insert({
       restaurant_id,
       customer_id,
