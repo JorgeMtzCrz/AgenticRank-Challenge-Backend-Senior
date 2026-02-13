@@ -1,6 +1,11 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../models/db');
+const {
+  computeIdempotencyHash,
+  findExistingOrderByHash,
+  recordIdempotencyKey,
+} = require('../models/idempotency');
 
 // GET /orders - List orders with restaurant and rider info
 router.get('/', async (req, res) => {
@@ -106,19 +111,63 @@ router.post('/', async (req, res) => {
     const delivery_fee = 2.99;
     const total = subtotal + delivery_fee;
 
-    const [newOrder] = await db('orders').insert({
-      restaurant_id,
-      customer_id,
-      items: JSON.stringify(items),
-      subtotal: subtotal.toFixed(2),
-      delivery_fee,
-      total: total.toFixed(2),
-      special_instructions: special_instructions || null,
-      status: 'pending',
-    }).returning('*');
+    const idempotencyHash = computeIdempotencyHash({
+      restaurantId: restaurant_id,
+      customerId: customer_id,
+      items,
+      specialInstructions: special_instructions,
+    });
 
-    res.status(201).json(newOrder);
+    const idempotencyWindowMinutes = parseInt(process.env.IDEMPOTENCY_WINDOW_MINUTES || '5', 10);
+
+    // Probabilistic cleanup of expired idempotency records (~1% of requests)
+    if (Math.random() < 0.01) {
+      db('order_idempotency_keys')
+        .where('created_at', '<', db.raw(`NOW() - INTERVAL '${idempotencyWindowMinutes * 2} minutes'`))
+        .delete()
+        .catch((cleanupError) => console.error('Idempotency cleanup error:', cleanupError));
+    }
+
+    const order = await db.transaction(async (trx) => {
+      const existingOrder = await findExistingOrderByHash(trx, idempotencyHash, idempotencyWindowMinutes);
+
+      if (existingOrder) {
+        return existingOrder;
+      }
+
+      const [newOrder] = await trx('orders').insert({
+        restaurant_id,
+        customer_id,
+        items: JSON.stringify(items),
+        subtotal: subtotal.toFixed(2),
+        delivery_fee,
+        total: total.toFixed(2),
+        special_instructions: special_instructions || null,
+        status: 'pending',
+      }).returning('*');
+
+      await recordIdempotencyKey(trx, idempotencyHash, newOrder.id);
+
+      return newOrder;
+    });
+
+    res.status(201).json(order);
   } catch (error) {
+    // Handle race condition where concurrent requests bypass the FOR UPDATE lock
+    if (error.code === '23505' && error.constraint?.includes('idempotency_hash')) {
+      const existingRecord = await db('order_idempotency_keys')
+        .where('idempotency_hash', error.detail?.match(/'([^']+)'/)?.[1])
+        .first();
+
+      if (existingRecord) {
+        const existingOrder = await db('orders').where('id', existingRecord.order_id).first();
+
+        if (existingOrder) {
+          return res.status(201).json(existingOrder);
+        }
+      }
+    }
+
     console.error('Error creating order:', error);
     res.status(500).json({ error: 'Internal server error' });
   }
