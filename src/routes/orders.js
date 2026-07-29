@@ -2,172 +2,263 @@ const express = require('express');
 const router = express.Router();
 const db = require('../models/db');
 
-// GET /orders - List orders with restaurant and rider info
-router.get('/', async (req, res) => {
-  try {
-    const { status, page = 1, limit = 20 } = req.query;
-    const offset = (page - 1) * limit;
+const { ApiError, asyncHandler } = require('../lib/errors');
+const { parsePagination, buildMeta } = require('../lib/pagination');
+const { parseId, optionalId } = require('../lib/params');
+const { ORDER_COLUMNS, withRelations, shapeOrder } = require('../lib/orderQueries');
+const { priceOrder } = require('../lib/pricing');
+const orderState = require('../lib/orderState');
+const idempotency = require('../lib/idempotency');
+const cache = require('../lib/cache');
+const { assertCanAccessCustomer, scopeToCaller } = require('../middleware/auth');
 
-    let query = db('orders').orderBy('created_at', 'desc').limit(limit).offset(offset);
+const IDEMPOTENCY_SCOPE = 'POST /orders';
 
-    if (status) {
-      query = query.where('status', status);
+/** Filters shared by the list query and its count, so the two cannot drift. */
+function applyOrderFilters(query, req) {
+  const { status, restaurant_id, customer_id, rider_id } = req.query;
+
+  if (status) {
+    if (!orderState.isValidStatus(status)) {
+      throw new ApiError(400,
+        `Invalid status filter. Must be one of: ${orderState.STATUSES.join(', ')}`,
+        { code: 'invalid_status_filter' });
+    }
+    query.where('o.status', status);
+  }
+
+  const restaurantId = optionalId(restaurant_id, 'restaurant_id');
+  if (restaurantId) query.where('o.restaurant_id', restaurantId);
+
+  const customerId = optionalId(customer_id, 'customer_id');
+  if (customerId) {
+    assertCanAccessCustomer(req.user, customerId);
+    query.where('o.customer_id', customerId);
+  }
+
+  const riderId = optionalId(rider_id, 'rider_id');
+  if (riderId) query.where('o.rider_id', riderId);
+
+  // A customer may only ever see their own orders.
+  return scopeToCaller(query, req.user);
+}
+
+// GET /orders - list orders with restaurant, rider and customer info
+router.get('/', asyncHandler(async (req, res) => {
+  const { page, limit, offset } = parsePagination(req.query);
+
+  const rows = await applyOrderFilters(withRelations(db('orders as o')), req)
+    .select(ORDER_COLUMNS)
+    // created_at alone is not unique, so it cannot define a total order: rows
+    // sharing a timestamp could shuffle between pages and appear twice. The id
+    // tiebreaker makes the ordering deterministic.
+    .orderBy([{ column: 'o.created_at', order: 'desc' }, { column: 'o.id', order: 'desc' }])
+    .limit(limit)
+    .offset(offset);
+
+  // The count previously ignored every filter, so ?status=delivered reported
+  // the size of the whole table.
+  const [{ count }] = await applyOrderFilters(db('orders as o'), req).count('* as count');
+
+  res.json({
+    data: rows.map((row) => shapeOrder(row, { user: req.user })),
+    pagination: buildMeta({ page, limit, total: Number(count) }),
+  });
+}));
+
+// GET /orders/:id - full order detail
+router.get('/:id', asyncHandler(async (req, res) => {
+  const id = parseId(req.params.id);
+
+  const row = await withRelations(db('orders as o'))
+    .where('o.id', id)
+    .select(ORDER_COLUMNS)
+    .first();
+
+  if (!row) throw new ApiError(404, 'Order not found', { code: 'order_not_found' });
+  assertCanAccessCustomer(req.user, row.customer_id);
+
+  res.json(shapeOrder(row, { detailed: true, user: req.user }));
+}));
+
+// POST /orders - create an order, at most once per Idempotency-Key
+router.post('/', asyncHandler(async (req, res) => {
+  const { restaurant_id, customer_id, items, special_instructions } = req.body || {};
+
+  const restaurantId = parseId(restaurant_id, 'restaurant_id');
+  const customerId = parseId(customer_id, 'customer_id');
+  assertCanAccessCustomer(req.user, customerId);
+
+  if (special_instructions !== undefined && special_instructions !== null) {
+    if (typeof special_instructions !== 'string' || special_instructions.length > 500) {
+      throw new ApiError(400, 'special_instructions must be a string of at most 500 characters.', {
+        code: 'invalid_special_instructions',
+      });
+    }
+  }
+
+  const idempotencyKey = req.get('Idempotency-Key') || req.get('X-Idempotency-Key') || null;
+  if (idempotencyKey && idempotencyKey.length > 255) {
+    throw new ApiError(400, 'Idempotency-Key must be at most 255 characters.', {
+      code: 'invalid_idempotency_key',
+    });
+  }
+
+  const naturalKey = idempotency.naturalFingerprint({
+    restaurant_id: restaurantId,
+    customer_id: customerId,
+    items,
+    special_instructions: special_instructions || null,
+  });
+
+  const outcome = await idempotency.execute({
+    db,
+    scope: IDEMPOTENCY_SCOPE,
+    idempotencyKey,
+    requestBody: req.body,
+    naturalKey,
+    handler: async (trx) => {
+      const restaurant = await trx('restaurants').where('id', restaurantId).first();
+      if (!restaurant) throw new ApiError(404, 'Restaurant not found', { code: 'restaurant_not_found' });
+      if (!restaurant.is_active) {
+        throw new ApiError(409, 'Restaurant is currently not accepting orders', {
+          code: 'restaurant_inactive',
+        });
+      }
+
+      const customer = await trx('customers').where('id', customerId).first();
+      if (!customer) throw new ApiError(404, 'Customer not found', { code: 'customer_not_found' });
+
+      // Prices come from menu_items, never from the request body.
+      const priced = await priceOrder(trx, restaurantId, items);
+
+      const [created] = await trx('orders').insert({
+        restaurant_id: restaurantId,
+        customer_id: customerId,
+        items: JSON.stringify(priced.items),
+        subtotal: priced.subtotal,
+        delivery_fee: priced.delivery_fee,
+        total: priced.total,
+        special_instructions: special_instructions || null,
+        status: 'pending',
+        dedup_fingerprint: naturalKey,
+      }).returning('*');
+
+      return { status: 201, body: created, orderId: created.id };
+    },
+  });
+
+  if (outcome.replayed) res.set('Idempotent-Replay', 'true');
+  if (outcome.deduped) res.set('X-Duplicate-Of', String(outcome.duplicateOf));
+  if (!outcome.replayed && !outcome.deduped) await cache.invalidateAnalytics();
+
+  const body = outcome.body;
+  res.status(outcome.status).json({
+    ...body,
+    items: typeof body.items === 'string' ? JSON.parse(body.items) : body.items,
+  });
+}));
+
+// PATCH /orders/:id/status - advance an order through its lifecycle
+router.patch('/:id/status', asyncHandler(async (req, res) => {
+  const id = parseId(req.params.id);
+  const { status } = req.body || {};
+
+  if (!status) {
+    throw new ApiError(400,
+      `Invalid status. Must be one of: ${orderState.STATUSES.join(', ')}`,
+      { code: 'invalid_status' });
+  }
+
+  const updated = await db.transaction(async (trx) => {
+    // Lock the order for the duration of the transition so two concurrent
+    // PATCHes cannot both read the same "before" state.
+    const order = await trx('orders').where('id', id).forUpdate().first();
+    if (!order) throw new ApiError(404, 'Order not found', { code: 'order_not_found' });
+
+    assertCanAccessCustomer(req.user, order.customer_id);
+    orderState.assertTransition(order.status, status);
+
+    const updates = { status, updated_at: trx.fn.now() };
+    const stamp = orderState.TIMESTAMP_FOR[status];
+    if (stamp) updates[stamp] = trx.fn.now();
+
+    if (status === 'confirmed' && !order.rider_id) {
+      // The old code read an available rider and then updated it with no lock,
+      // so concurrent confirmations handed the same rider several orders.
+      // SKIP LOCKED lets each transaction claim a *different* free rider
+      // instead of queueing on the same row.
+      const claimed = await trx('riders')
+        .where('status', 'available')
+        .orderBy('id')
+        .limit(1)
+        .forUpdate()
+        .skipLocked()
+        .first();
+
+      if (claimed) {
+        updates.rider_id = claimed.id;
+        await trx('riders').where('id', claimed.id).update({
+          status: 'on_delivery',
+          updated_at: trx.fn.now(),
+        });
+      }
+      // No rider free: the order still advances and is picked up by the next
+      // assignment sweep rather than failing the customer's request.
     }
 
-    const orders = await query;
-
-    const enrichedOrders = [];
-    for (const order of orders) {
-      const restaurant = await db('restaurants').where('id', order.restaurant_id).first();
-      const rider = order.rider_id
-        ? await db('riders').where('id', order.rider_id).first()
-        : null;
-      const customer = await db('customers').where('id', order.customer_id).first();
-
-      enrichedOrders.push({
-        ...order,
-        items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-        restaurant: restaurant ? { id: restaurant.id, name: restaurant.name, cuisine: restaurant.cuisine } : null,
-        rider: rider ? { id: rider.id, name: rider.name, vehicle_type: rider.vehicle_type } : null,
-        customer: customer ? { id: customer.id, name: customer.name, email: customer.email } : null,
+    if ((status === 'delivered' || status === 'cancelled') && order.rider_id) {
+      await trx('riders').where('id', order.rider_id).update({
+        status: 'available',
+        updated_at: trx.fn.now(),
       });
     }
 
-    const [{ count }] = await db('orders').count('* as count');
+    const [row] = await trx('orders').where('id', id).update(updates).returning('*');
+    return row;
+  });
 
-    res.json({
-      data: enrichedOrders,
-      pagination: {
-        page: parseInt(page),
-        limit: parseInt(limit),
-        total: parseInt(count),
-      },
-    });
-  } catch (error) {
-    console.error('Error fetching orders:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+  await cache.invalidateAnalytics();
 
+  res.json({
+    ...updated,
+    items: typeof updated.items === 'string' ? JSON.parse(updated.items) : updated.items,
+  });
+}));
 
-router.get('/:id', async (req, res) => {
-  try {
-    const order = await db('orders').where('id', req.params.id).first();
+// DELETE /orders/:id - documented in the README but never implemented
+router.delete('/:id', asyncHandler(async (req, res) => {
+  const id = parseId(req.params.id);
 
-    if (!order) {
-      return res.status(404).json({ error: 'Order not found' });
+  await db.transaction(async (trx) => {
+    const order = await trx('orders').where('id', id).forUpdate().first();
+    if (!order) throw new ApiError(404, 'Order not found', { code: 'order_not_found' });
+
+    assertCanAccessCustomer(req.user, order.customer_id);
+
+    // An order already being prepared or delivered is a financial and
+    // operational record; deleting it would strand a rider and lose history.
+    if (!['pending', 'cancelled'].includes(order.status)) {
+      throw new ApiError(409,
+        `Cannot delete an order with status ${order.status}. Cancel it first.`,
+        { code: 'order_not_deletable', order_status: order.status });
     }
 
-    const restaurant = await db('restaurants').where('id', order.restaurant_id).first();
-    const rider = order.rider_id ? await db('riders').where('id', order.rider_id).first() : null;
-    const customer = await db('customers').where('id', order.customer_id).first();
-
-    res.json({
-      ...order,
-      items: typeof order.items === 'string' ? JSON.parse(order.items) : order.items,
-      restaurant: restaurant ? { id: restaurant.id, name: restaurant.name, cuisine: restaurant.cuisine, phone: restaurant.phone } : null,
-      rider: rider ? { id: rider.id, name: rider.name, phone: rider.phone, vehicle_type: rider.vehicle_type } : null,
-      customer: customer ? { id: customer.id, name: customer.name, email: customer.email, phone: customer.phone } : null,
-    });
-  } catch (error) {
-    console.error('Error fetching order:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-
-router.post('/', async (req, res) => {
-  try {
-    const { restaurant_id, customer_id, items, special_instructions } = req.body;
-
-    // Basic validation
-    if (!restaurant_id || !customer_id || !items || !Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ error: 'Missing required fields: restaurant_id, customer_id, items' });
+    if (order.rider_id) {
+      await trx('riders').where('id', order.rider_id).update({
+        status: 'available',
+        updated_at: trx.fn.now(),
+      });
     }
 
-    // Verify restaurant exists
-    const restaurant = await db('restaurants').where('id', restaurant_id).first();
-    if (!restaurant) {
-      return res.status(404).json({ error: 'Restaurant not found' });
-    }
+    // Drop the idempotency record too, otherwise the key would replay a
+    // response referring to an order that no longer exists.
+    await trx('order_idempotency_keys').where('order_id', id).del();
+    await trx('orders').where('id', id).del();
+  });
 
-    if (!restaurant.is_active) {
-      return res.status(400).json({ error: 'Restaurant is currently not accepting orders' });
-    }
-
-    // Verify customer exists
-    const customer = await db('customers').where('id', customer_id).first();
-    if (!customer) {
-      return res.status(404).json({ error: 'Customer not found' });
-    }
-
-    // Calculate totals
-    const subtotal = items.reduce((sum, item) => sum + (item.price * (item.quantity || 1)), 0);
-    const delivery_fee = 2.99;
-    const total = subtotal + delivery_fee;
-
-    const [newOrder] = await db('orders').insert({
-      restaurant_id,
-      customer_id,
-      items: JSON.stringify(items),
-      subtotal: subtotal.toFixed(2),
-      delivery_fee,
-      total: total.toFixed(2),
-      special_instructions: special_instructions || null,
-      status: 'pending',
-    }).returning('*');
-
-    res.status(201).json(newOrder);
-  } catch (error) {
-    console.error('Error creating order:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
-
-// PATCH /orders/:id/status - Update order status
-router.patch('/:id/status', async (req, res) => {
-  try {
-    const { status } = req.body;
-    const validStatuses = ['pending', 'confirmed', 'preparing', 'picked_up', 'delivered', 'cancelled'];
-
-    if (!status || !validStatuses.includes(status)) {
-      return res.status(400).json({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
-    }
-
-    const order = await db('orders').where('id', req.params.id).first();
-    if (!order) {
-      return res.status(404).json({ error: 'Order not found' });
-    }
-
-    const updates = { status, updated_at: new Date() };
-
-    // Set timestamps based on status
-    if (status === 'confirmed') updates.confirmed_at = new Date();
-    if (status === 'preparing') updates.prepared_at = new Date();
-    if (status === 'picked_up') updates.picked_up_at = new Date();
-    if (status === 'delivered') updates.delivered_at = new Date();
-
-    // Assign rider when confirmed
-    if (status === 'confirmed' && !order.rider_id) {
-      const availableRider = await db('riders').where('status', 'available').first();
-      if (availableRider) {
-        updates.rider_id = availableRider.id;
-        await db('riders').where('id', availableRider.id).update({ status: 'on_delivery' });
-      }
-    }
-
-    // Free up rider when delivered or cancelled
-    if ((status === 'delivered' || status === 'cancelled') && order.rider_id) {
-      await db('riders').where('id', order.rider_id).update({ status: 'available' });
-    }
-
-    const [updated] = await db('orders').where('id', req.params.id).update(updates).returning('*');
-
-    res.json(updated);
-  } catch (error) {
-    console.error('Error updating order status:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
-});
+  await cache.invalidateAnalytics();
+  res.status(204).send();
+}));
 
 module.exports = router;
